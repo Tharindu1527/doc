@@ -1,6 +1,7 @@
-# services/mongodb_service.py
+# services/mongodb_service.py - FIXED VERSION
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import IndexModel, ASCENDING, DESCENDING
+from pymongo.errors import DuplicateKeyError, OperationFailure
 from typing import List, Dict, Optional
 from datetime import datetime, timedelta
 import os
@@ -29,8 +30,8 @@ class MongoDBService:
             self.client = AsyncIOMotorClient(self.connection_string)
             self.db = self.client.doctalk_ai
             
-            # Create indexes for better performance
-            await self._create_indexes()
+            # Create indexes for better performance (with proper error handling)
+            await self._create_indexes_safely()
             
             # Test connection
             await self.client.admin.command('ping')
@@ -46,41 +47,74 @@ class MongoDBService:
             self.client.close()
             print("👋 Disconnected from MongoDB")
     
-    async def _create_indexes(self):
-        """Create database indexes for optimal performance"""
+    async def _create_indexes_safely(self):
+        """Create database indexes with proper error handling"""
         try:
             # Appointments indexes
-            appointments_indexes = [
-                IndexModel([("date", ASCENDING), ("time", ASCENDING)]),
-                IndexModel([("patient_id", ASCENDING)]),
-                IndexModel([("doctor", ASCENDING)]),
-                IndexModel([("status", ASCENDING)]),
-                IndexModel([("created_at", DESCENDING)])
-            ]
-            await self.db[self.appointments_collection].create_indexes(appointments_indexes)
+            try:
+                appointments_indexes = [
+                    IndexModel([("date", ASCENDING), ("time", ASCENDING)]),
+                    IndexModel([("patient_id", ASCENDING)]),
+                    IndexModel([("doctor", ASCENDING)]),
+                    IndexModel([("status", ASCENDING)]),
+                    IndexModel([("created_at", DESCENDING)])
+                ]
+                await self.db[self.appointments_collection].create_indexes(appointments_indexes)
+            except OperationFailure as e:
+                if "IndexKeySpecsConflict" not in str(e):
+                    print(f"⚠️ Appointments index creation warning: {str(e)}")
             
-            # Patients indexes
-            patients_indexes = [
-                IndexModel([("email", ASCENDING)], unique=True),
-                IndexModel([("phone", ASCENDING)]),
-                IndexModel([("name", "text")])
-            ]
-            await self.db[self.patients_collection].create_indexes(patients_indexes)
+            # Patients indexes (handle existing unique constraints)
+            try:
+                # Drop existing problematic indexes first
+                try:
+                    await self.db[self.patients_collection].drop_index("email_1")
+                except:
+                    pass  # Index might not exist
+                
+                patients_indexes = [
+                    IndexModel([("email", ASCENDING)], unique=True, name="email_unique_idx"),
+                    IndexModel([("phone", ASCENDING)]),
+                    IndexModel([("patient_id", ASCENDING)], unique=True, name="patient_id_unique_idx")
+                ]
+                await self.db[self.patients_collection].create_indexes(patients_indexes)
+            except OperationFailure as e:
+                if "IndexKeySpecsConflict" not in str(e):
+                    print(f"⚠️ Patients index creation warning: {str(e)}")
             
             # Doctors indexes
-            doctors_indexes = [
-                IndexModel([("name", ASCENDING)]),
-                IndexModel([("specialty", ASCENDING)]),
-                IndexModel([("available", ASCENDING)])
-            ]
-            await self.db[self.doctors_collection].create_indexes(doctors_indexes)
+            try:
+                doctors_indexes = [
+                    IndexModel([("email", ASCENDING)], unique=True, name="doctor_email_unique_idx"),
+                    IndexModel([("doctor_id", ASCENDING)], unique=True, name="doctor_id_unique_idx"),
+                    IndexModel([("name", ASCENDING)]),
+                    IndexModel([("primary_specialty", ASCENDING)]),
+                    IndexModel([("available", ASCENDING)])
+                ]
+                await self.db[self.doctors_collection].create_indexes(doctors_indexes)
+            except OperationFailure as e:
+                if "IndexKeySpecsConflict" not in str(e):
+                    print(f"⚠️ Doctors index creation warning: {str(e)}")
             
-            print("✅ Database indexes created successfully")
+            # Conversations indexes
+            try:
+                conversations_indexes = [
+                    IndexModel([("session_id", ASCENDING)]),
+                    IndexModel([("timestamp", DESCENDING)]),
+                    IndexModel([("user_input", "text")])
+                ]
+                await self.db[self.conversations_collection].create_indexes(conversations_indexes)
+            except OperationFailure as e:
+                if "IndexKeySpecsConflict" not in str(e):
+                    print(f"⚠️ Conversations index creation warning: {str(e)}")
+            
+            print("✅ Database indexes created/verified successfully")
             
         except Exception as e:
-            print(f"Index creation error: {str(e)}")
+            print(f"⚠️ Index creation error: {str(e)}")
+            # Continue without failing - indexes are for performance only
     
-    # Appointment operations
+    # Appointment operations (unchanged)
     async def create_appointment(self, appointment: AppointmentCreate) -> Dict:
         """Create a new appointment"""
         try:
@@ -180,7 +214,8 @@ class MongoDBService:
         try:
             patient_data.update({
                 "created_at": datetime.utcnow(),
-                "updated_at": datetime.utcnow()
+                "updated_at": datetime.utcnow(),
+                "status": "active"
             })
             
             result = await self.db[self.patients_collection].insert_one(patient_data)
@@ -196,10 +231,11 @@ class MongoDBService:
             print(f"Create patient error: {str(e)}")
             raise
     
-    async def get_patients(self, skip: int = 0, limit: int = 100) -> List[Dict]:
+    async def get_patients(self, skip: int = 0, limit: int = 100, filters: Optional[Dict] = None) -> List[Dict]:
         """Get all patients"""
         try:
-            cursor = self.db[self.patients_collection].find().skip(skip).limit(limit)
+            query = filters or {}
+            cursor = self.db[self.patients_collection].find(query).skip(skip).limit(limit)
             patients = await cursor.to_list(length=None)
             
             for patient in patients:
@@ -227,6 +263,25 @@ class MongoDBService:
             print(f"Get patient error: {str(e)}")
             return None
     
+    async def update_patient(self, patient_id: str, update_data: Dict) -> Optional[Dict]:
+        """Update a patient"""
+        try:
+            update_data["updated_at"] = datetime.utcnow()
+            
+            result = await self.db[self.patients_collection].update_one(
+                {"_id": ObjectId(patient_id)},
+                {"$set": update_data}
+            )
+            
+            if result.modified_count > 0:
+                return await self.get_patient(patient_id)
+            
+            return None
+            
+        except Exception as e:
+            print(f"Update patient error: {str(e)}")
+            return None
+    
     async def find_patient_by_email(self, email: str) -> Optional[Dict]:
         """Find patient by email"""
         try:
@@ -248,7 +303,8 @@ class MongoDBService:
             doctor_data.update({
                 "created_at": datetime.utcnow(),
                 "updated_at": datetime.utcnow(),
-                "available": True
+                "available": True,
+                "status": "active"
             })
             
             result = await self.db[self.doctors_collection].insert_one(doctor_data)
@@ -264,10 +320,11 @@ class MongoDBService:
             print(f"Create doctor error: {str(e)}")
             raise
     
-    async def get_doctors(self, skip: int = 0, limit: int = 100) -> List[Dict]:
+    async def get_doctors(self, skip: int = 0, limit: int = 100, filters: Optional[Dict] = None) -> List[Dict]:
         """Get all doctors"""
         try:
-            cursor = self.db[self.doctors_collection].find().skip(skip).limit(limit)
+            query = filters or {}
+            cursor = self.db[self.doctors_collection].find(query).skip(skip).limit(limit)
             doctors = await cursor.to_list(length=None)
             
             for doctor in doctors:
@@ -279,10 +336,59 @@ class MongoDBService:
             print(f"Get doctors error: {str(e)}")
             return []
     
+    async def get_doctor(self, doctor_id: str) -> Optional[Dict]:
+        """Get a specific doctor by ID"""
+        try:
+            doctor = await self.db[self.doctors_collection].find_one(
+                {"_id": ObjectId(doctor_id)}
+            )
+            
+            if doctor:
+                doctor["_id"] = str(doctor["_id"])
+            
+            return doctor
+            
+        except Exception as e:
+            print(f"Get doctor error: {str(e)}")
+            return None
+    
+    async def update_doctor(self, doctor_id: str, update_data: Dict) -> Optional[Dict]:
+        """Update a doctor"""
+        try:
+            update_data["updated_at"] = datetime.utcnow()
+            
+            result = await self.db[self.doctors_collection].update_one(
+                {"_id": ObjectId(doctor_id)},
+                {"$set": update_data}
+            )
+            
+            if result.modified_count > 0:
+                return await self.get_doctor(doctor_id)
+            
+            return None
+            
+        except Exception as e:
+            print(f"Update doctor error: {str(e)}")
+            return None
+    
+    async def find_doctor_by_email(self, email: str) -> Optional[Dict]:
+        """Find doctor by email"""
+        try:
+            doctor = await self.db[self.doctors_collection].find_one({"email": email})
+            
+            if doctor:
+                doctor["_id"] = str(doctor["_id"])
+            
+            return doctor
+            
+        except Exception as e:
+            print(f"Find doctor by email error: {str(e)}")
+            return None
+    
     async def get_available_doctors(self) -> List[Dict]:
         """Get all available doctors"""
         try:
-            cursor = self.db[self.doctors_collection].find({"available": True})
+            cursor = self.db[self.doctors_collection].find({"available": True, "status": "active"})
             doctors = await cursor.to_list(length=None)
             
             for doctor in doctors:
@@ -297,14 +403,24 @@ class MongoDBService:
     async def find_doctor_by_name(self, name: str) -> Optional[Dict]:
         """Find doctor by name"""
         try:
-            doctor = await self.db[self.doctors_collection].find_one(
-                {"name": {"$regex": name, "$options": "i"}}
-            )
+            # Try different name variations
+            patterns = [
+                {"name": {"$regex": name, "$options": "i"}},
+                {"first_name": {"$regex": name, "$options": "i"}},
+                {"last_name": {"$regex": name, "$options": "i"}},
+                {"$or": [
+                    {"first_name": {"$regex": name, "$options": "i"}},
+                    {"last_name": {"$regex": name, "$options": "i"}}
+                ]}
+            ]
             
-            if doctor:
-                doctor["_id"] = str(doctor["_id"])
+            for pattern in patterns:
+                doctor = await self.db[self.doctors_collection].find_one(pattern)
+                if doctor:
+                    doctor["_id"] = str(doctor["_id"])
+                    return doctor
             
-            return doctor
+            return None
             
         except Exception as e:
             print(f"Find doctor by name error: {str(e)}")
@@ -315,12 +431,7 @@ class MongoDBService:
         """Log a voice conversation"""
         try:
             conversation_data.update({
-                "timestamp": datetime.utcnow(),
-                "session_id": conversation_data.get("session_id"),
-                "user_input": conversation_data.get("user_input"),
-                "ai_response": conversation_data.get("ai_response"),
-                "action_taken": conversation_data.get("action_taken"),
-                "success": conversation_data.get("success", True)
+                "timestamp": datetime.utcnow()
             })
             
             result = await self.db[self.conversations_collection].insert_one(conversation_data)
@@ -329,6 +440,37 @@ class MongoDBService:
         except Exception as e:
             print(f"Log conversation error: {str(e)}")
             return ""
+    
+    async def get_conversation_logs(self, session_id: str = None, limit: int = 50) -> List[Dict]:
+        """Get conversation logs"""
+        try:
+            query = {}
+            if session_id:
+                query["session_id"] = session_id
+            
+            cursor = self.db[self.conversations_collection].find(query).sort("timestamp", DESCENDING).limit(limit)
+            conversations = await cursor.to_list(length=None)
+            
+            for conversation in conversations:
+                conversation["_id"] = str(conversation["_id"])
+            
+            return conversations
+            
+        except Exception as e:
+            print(f"Get conversation logs error: {str(e)}")
+            return []
+    
+    async def clear_conversation_logs(self, session_id: str) -> int:
+        """Clear conversation logs for a session"""
+        try:
+            result = await self.db[self.conversations_collection].delete_many({
+                "session_id": session_id
+            })
+            return result.deleted_count
+            
+        except Exception as e:
+            print(f"Clear conversation logs error: {str(e)}")
+            return 0
     
     # Analytics and reporting
     async def get_appointment_stats(self) -> Dict:
@@ -407,6 +549,24 @@ class MongoDBService:
             print(f"Get doctor stats error: {str(e)}")
             return {}
     
+    async def get_patient_count(self, filters: Optional[Dict] = None) -> int:
+        """Get patient count"""
+        try:
+            query = filters or {}
+            return await self.db[self.patients_collection].count_documents(query)
+        except Exception as e:
+            print(f"Get patient count error: {str(e)}")
+            return 0
+    
+    async def get_doctor_count(self, filters: Optional[Dict] = None) -> int:
+        """Get doctor count"""
+        try:
+            query = filters or {}
+            return await self.db[self.doctors_collection].count_documents(query)
+        except Exception as e:
+            print(f"Get doctor count error: {str(e)}")
+            return 0
+    
     # Utility methods
     async def check_appointment_conflict(self, doctor: str, date: str, time: str, exclude_id: str = None) -> bool:
         """Check if there's a scheduling conflict"""
@@ -469,6 +629,32 @@ class MongoDBService:
         except Exception as e:
             print(f"Search appointments error: {str(e)}")
             return []
+    
+    async def get_voice_analytics(self, days: int = 30) -> Dict:
+        """Get voice interaction analytics"""
+        try:
+            # Get conversations from last N days
+            cutoff_date = datetime.utcnow() - timedelta(days=days)
+            
+            total_conversations = await self.db[self.conversations_collection].count_documents({
+                "timestamp": {"$gte": cutoff_date}
+            })
+            
+            successful_conversations = await self.db[self.conversations_collection].count_documents({
+                "timestamp": {"$gte": cutoff_date},
+                "success": True
+            })
+            
+            return {
+                "total_conversations": total_conversations,
+                "successful_conversations": successful_conversations,
+                "success_rate": (successful_conversations / total_conversations * 100) if total_conversations > 0 else 0,
+                "period_days": days
+            }
+            
+        except Exception as e:
+            print(f"Get voice analytics error: {str(e)}")
+            return {}
     
     async def cleanup_old_conversations(self, days_old: int = 30) -> int:
         """Clean up old conversation logs"""
